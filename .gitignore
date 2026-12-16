@@ -1,0 +1,15 @@
+# Python
+python/.venv/
+python/__pycache__/
+*.py[cod]
+*$py.class
+
+# MediaPipe model (auto-downloaded by gesty.py)
+python/hand_landmarker.task
+
+# macOS
+.DS_Store
+
+# Arduino / PlatformIO
+.pio/
+build/
