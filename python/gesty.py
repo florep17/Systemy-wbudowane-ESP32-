@@ -29,7 +29,7 @@ from mediapipe.tasks.python import vision
 # ============================================================
 START_WITH_MAC_WEBCAM = True    # Domyślny tryb przy starcie (True = MacBook, False = ESP32)
 ESP32_IP = "172.20.10.2"        # IP ESP32 w sieci Wi-Fi
-STABLE_FRAMES = 3               # Debounce: liczba kolejnych identycznych klatek
+STABLE_FRAMES = 2               # Debounce: szybsza reakcja również na strumieniu z ESP32
 
 GESTURE_TIMEOUT = 1.5           # Timeout wysyłania gestu po HTTP [s]
 
@@ -40,17 +40,23 @@ MODEL_URL = (
 )
 
 GESTURE_LABELS = {
-    "open": "OTWARTA DLON",
-    "fist": "PIESC (STOP)",
-    "peace": "DWA PALCE",
-    "none": "BRAK GESTU",
+    "a": "LITERA A",
+    "b": "LITERA B",
+    "c": "LITERA C",
+    "d": "LITERA D",
+    "e": "LITERA E",
+    "f": "LITERA F",
+    "none": "BRAK LITERY",
 }
 
 GESTURE_COLORS = {
-    "open": (0, 200, 0),        # zielony
-    "fist": (0, 0, 230),        # czerwony
-    "peace": (255, 190, 0),     # niebiesko-żółty (BGR)
-    "none": (180, 180, 180),    # szary
+    "a": (0, 220, 100),
+    "b": (0, 220, 100),
+    "c": (0, 220, 100),
+    "d": (0, 220, 100),
+    "e": (0, 220, 100),
+    "f": (0, 220, 100),
+    "none": (180, 180, 180),
 }
 
 HAND_CONNECTIONS = vision.HandLandmarksConnections.HAND_CONNECTIONS
@@ -148,8 +154,15 @@ def _dist(p1, p2) -> float:
 
 
 def classify_gesture(landmarks) -> str:
-    """Klasyfikuje gest dłoni na podstawie odległości końcówek palców od nadgarstka."""
+    """
+    Klasyfikuje litery alfabetu PJM: A, B, C, D, E, F
+    na podstawie znormalizowanych odległości punktów dłoni MediaPipe.
+    """
     wrist = landmarks[0]
+    palm_size = _dist(wrist, landmarks[9])
+    if palm_size < 1e-5:
+        return "none"
+
     finger_pairs = [
         (8, 6),    # wskazujący
         (12, 10),  # środkowy
@@ -166,12 +179,36 @@ def classify_gesture(landmarks) -> str:
     index_up, middle_up, ring_up, pinky_up = extended
     up_count = sum(extended)
 
+    # Odległości pomocnicze znormalizowane rozmiarem dłoni
+    thumb_to_index = _dist(landmarks[4], landmarks[8]) / palm_size
+    thumb_to_middle = _dist(landmarks[4], landmarks[12]) / palm_size
+    index_open = _dist(landmarks[8], landmarks[5]) / palm_size
+    middle_open = _dist(landmarks[12], landmarks[9]) / palm_size
+    index_wrist = _dist(landmarks[8], wrist) / palm_size
+    middle_wrist = _dist(landmarks[12], wrist) / palm_size
+
+    # F: środkowy, serdeczny, mały wyprostowane; wskazujący zgięty / złączony z kciukiem
+    if middle_up and ring_up and pinky_up and (not index_up or thumb_to_index < 0.45):
+        return "f"
+
+    # B: wszystkie 4 palce wyprostowane w górę
     if up_count == 4:
-        return "open"
+        return "b"
+
+    # D: tylko palec wskazujący wyprostowany
+    if index_up and not middle_up and not ring_up and not pinky_up:
+        return "d"
+
+    # A / C / E: żaden z 4 palców nie jest wyprostowany pionowo w górę
     if up_count == 0:
-        return "fist"
-    if index_up and middle_up and not ring_up and not pinky_up:
-        return "peace"
+        # C: palce tworzą otwarty łuk w bok (przerwa między kciukiem a wskazującym)
+        if 0.38 < thumb_to_index < 1.35 and index_open > 0.42 and middle_open > 0.42:
+            return "c"
+        # E: palce złączone płasko z przodu przy kciuku (daszek)
+        if thumb_to_index <= 0.38 and thumb_to_middle <= 0.55 and index_wrist > 0.85 and middle_wrist > 0.85:
+            return "e"
+        # A: zamknięta pięść
+        return "a"
 
     return "none"
 
@@ -375,9 +412,9 @@ def main():
         base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=1,
-        min_hand_detection_confidence=0.6,
-        min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
+        min_hand_detection_confidence=0.45,
+        min_hand_presence_confidence=0.40,
+        min_tracking_confidence=0.40,
     )
 
     state = {"use_mac": START_WITH_MAC_WEBCAM, "requested_mac": START_WITH_MAC_WEBCAM}

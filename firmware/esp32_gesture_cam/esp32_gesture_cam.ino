@@ -187,9 +187,19 @@ bool applyGesture(const String& gesture) {
   } else if (gesture == "none") {
     digitalWrite(LED_GREEN_PIN, LOW);
     digitalWrite(LED_RED_PIN, LOW);
-    lcdShow("System gotowy", "Pokaz gest...");
+    lcdShow("System gotowy", "Pokaz litere A-F");
     if (gesture != currentGesture) {
       startTonePattern(TONE_NONE, 0);
+    }
+  } else if (gesture == "a" || gesture == "b" || gesture == "c" ||
+             gesture == "d" || gesture == "e" || gesture == "f") {
+    digitalWrite(LED_GREEN_PIN, HIGH);
+    digitalWrite(LED_RED_PIN, LOW);
+    char line2[17];
+    snprintf(line2, sizeof(line2), "Litera: %c", (char)toupper(gesture[0]));
+    lcdShow("Jezyk migowy:", line2);
+    if (gesture != currentGesture) {
+      startTonePattern(TONE_OPEN, sizeof(TONE_OPEN) / sizeof(ToneStep));
     }
   } else {
     return false;
@@ -226,7 +236,7 @@ bool initCamera() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size   = FRAMESIZE_QVGA; // 320x240 dla niskich opoznien
-  config.jpeg_quality = 12;             // 0-63 (nizsza liczba = lepsza jakosc)
+  config.jpeg_quality = 18;             // Lżejsze klatki JPEG (~3-4 KB) -> szybszy transfer Wi-Fi
 
   if (psramFound()) {
     config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -249,12 +259,18 @@ bool initCamera() {
 
   sensor_t* s = esp_camera_sensor_get();
   if (s != nullptr) {
-    // Korekcja obrazu dla sensora OV3660
+    // Korekcja obrazu i ekspozycji dla sensora OV3660 (lepsza widoczność dłoni)
     s->set_vflip(s, 1);
+    s->set_exposure_ctrl(s, 1);
+    s->set_aec2(s, 1);
+    s->set_gain_ctrl(s, 1);
+    s->set_awb_gain(s, 1);
+    s->set_brightness(s, 1);
+    s->set_contrast(s, 1);
     if (s->id.PID == OV3660_PID) {
-      Serial.println("[CAM] Wykryto sensor OV3660 (vflip=1 ustawiony).");
+      Serial.println("[CAM] Wykryto sensor OV3660 (vflip=1 + auto-ekspozycja).");
     } else {
-      Serial.printf("[CAM] Sensor PID: 0x%04X (vflip=1 ustawiony).\n", s->id.PID);
+      Serial.printf("[CAM] Sensor PID: 0x%04X (vflip=1 + auto-ekspozycja).\n", s->id.PID);
     }
   }
 
