@@ -13,6 +13,7 @@ import glob
 import math
 import os
 import termios
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -216,35 +217,78 @@ def classify_gesture(landmarks) -> str:
 # ============================================================
 # 5. KOMUNIKACJA Z ESP32 PO WI-FI
 # ============================================================
-def iter_esp32_stream(stream_url: str):
-    """Strumieniuje klatki JPEG z endpointu MJPEG (:81/stream) przez jedno połączenie TCP."""
-    while True:
-        try:
-            with requests.get(stream_url, stream=True, timeout=(2.5, 4.0)) as resp:
-                if resp.status_code != 200:
-                    yield None
-                    time.sleep(0.4)
-                    continue
-                buf = bytearray()
-                for chunk in resp.iter_content(chunk_size=4096):
-                    if not chunk:
+class Esp32StreamReader:
+    """
+    Czyta strumień MJPEG (:81/stream) w osobnym wątku i zawsze przechowuje
+    wyłącznie najnowszą klatkę (stare klatki w buforze są odrzucane).
+    """
+
+    def __init__(self, stream_url: str):
+        self.stream_url = stream_url
+        self._lock = threading.Lock()
+        self._latest_frame = None
+        self._connected = False
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop_event.is_set():
+            try:
+                with requests.get(
+                    self.stream_url, stream=True, timeout=(2.5, 4.0)
+                ) as resp:
+                    if resp.status_code != 200:
+                        with self._lock:
+                            self._connected = False
+                        time.sleep(0.3)
                         continue
-                    buf.extend(chunk)
-                    start = buf.find(b"\xff\xd8")
-                    end = buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
-                    if start != -1 and end != -1:
-                        jpg = bytes(buf[start : end + 2])
-                        del buf[: end + 2]
-                        frame = cv2.imdecode(
-                            np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR
-                        )
-                        if frame is not None:
-                            yield frame
-                    elif len(buf) > 512 * 1024:
-                        buf.clear()
-        except requests.RequestException:
-            yield None
-            time.sleep(0.25)
+                    with self._lock:
+                        self._connected = True
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if self._stop_event.is_set():
+                            break
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        # Wyciągnij NAJNOWSZY kompletny JPEG z bufora (odrzuć starsze)
+                        last_jpg = None
+                        while True:
+                            start = buf.find(b"\xff\xd8")
+                            if start == -1:
+                                break
+                            end = buf.find(b"\xff\xd9", start + 2)
+                            if end == -1:
+                                if start > 0:
+                                    del buf[:start]
+                                break
+                            last_jpg = bytes(buf[start : end + 2])
+                            del buf[: end + 2]
+                        if last_jpg is not None:
+                            frame = cv2.imdecode(
+                                np.frombuffer(last_jpg, dtype=np.uint8),
+                                cv2.IMREAD_COLOR,
+                            )
+                            if frame is not None:
+                                with self._lock:
+                                    self._latest_frame = frame
+                        elif len(buf) > 512 * 1024:
+                            buf.clear()
+            except requests.RequestException:
+                with self._lock:
+                    self._connected = False
+                    self._latest_frame = None
+                time.sleep(0.25)
+
+    def get_latest(self):
+        with self._lock:
+            if not self._connected or self._latest_frame is None:
+                return None
+            return self._latest_frame.copy()
+
+    def stop(self):
+        self._stop_event.set()
 
 
 def send_gesture_http(session: requests.Session, gesture_url: str, gesture: str) -> bool:
@@ -435,7 +479,7 @@ def main():
     session = requests.Session()
 
     cap = open_mac_camera() if state["use_mac"] else None
-    stream_iter = None if state["use_mac"] else iter_esp32_stream(stream_url)
+    stream_reader = None if state["use_mac"] else Esp32StreamReader(stream_url)
 
     candidate_gesture = "none"
     candidate_count = 0
@@ -453,7 +497,9 @@ def main():
                 if state["requested_mac"] != state["use_mac"]:
                     state["use_mac"] = state["requested_mac"]
                     if state["use_mac"]:
-                        stream_iter = None
+                        if stream_reader is not None:
+                            stream_reader.stop()
+                            stream_reader = None
                         if cap is None:
                             cap = open_mac_camera()
                         print("[TRYB] Przełączono na: Kamera MacBook (USB)")
@@ -461,7 +507,7 @@ def main():
                         if cap is not None:
                             cap.release()
                             cap = None
-                        stream_iter = iter_esp32_stream(stream_url)
+                        stream_reader = Esp32StreamReader(stream_url)
                         print(f"[TRYB] Przełączono na: Kamera ESP32 ({ESP32_IP})")
                     candidate_gesture = "none"
                     candidate_count = 0
@@ -477,12 +523,13 @@ def main():
                     if frame is None:
                         frame = make_placeholder_frame("Brak dostepu do kamery MacBooka")
                 else:
-                    esp_frame = next(stream_iter)
+                    esp_frame = stream_reader.get_latest() if stream_reader else None
                     if esp_frame is not None:
                         frame = esp_frame
                         has_real_frame = True
                     else:
                         frame = make_placeholder_frame(f"Laczenie z ESP32 ({ESP32_IP}:81)...")
+                        time.sleep(0.03)
 
                 raw_gesture = "none"
                 if has_real_frame:
@@ -541,6 +588,8 @@ def main():
                 elif key == ord("2"):
                     state["requested_mac"] = False
         finally:
+            if stream_reader is not None:
+                stream_reader.stop()
             if cap is not None:
                 cap.release()
             serial_bridge.close()
