@@ -28,7 +28,7 @@ from mediapipe.tasks.python import vision
 # 1. KONFIGURACJA
 # ============================================================
 START_WITH_MAC_WEBCAM = True    # Domyślny tryb przy starcie (True = MacBook, False = ESP32)
-ESP32_IP = "172.20.10.2"        # IP ESP32 w sieci Wi-Fi
+ESP32_IP = "192.168.4.1"        # IP ESP32 w trybie SoftAP (sieć: ESP32-GESTY)
 STABLE_FRAMES = 2               # Debounce: szybsza reakcja również na strumieniu z ESP32
 
 GESTURE_TIMEOUT = 1.5           # Timeout wysyłania gestu po HTTP [s]

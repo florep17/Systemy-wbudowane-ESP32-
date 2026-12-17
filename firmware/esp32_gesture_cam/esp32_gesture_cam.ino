@@ -5,8 +5,15 @@
 #include <LiquidCrystal_I2C.h>
 
 // ============================================================
-// 1. KONFIGURACJA WI-FI (uzupełnij swoimi danymi)
+// 1. KONFIGURACJA WI-FI
+//    USE_SOFT_AP = true  -> ESP32 tworzy własną sieć ESP32-GESTY (192.168.4.1)
+//    USE_SOFT_AP = false -> ESP32 łączy się z siecią WIFI_SSID poniżej
 // ============================================================
+#define USE_SOFT_AP true
+
+const char* AP_SSID = "ESP32-GESTY";
+const char* AP_PASSWORD = "12345678";
+
 const char* WIFI_SSID = "iPhone (Kurpiela)";
 const char* WIFI_PASSWORD = "12345678";
 
@@ -404,6 +411,16 @@ void setup() {
     }
   }
 
+  String ipStr;
+#if USE_SOFT_AP
+  WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  ipStr = WiFi.softAPIP().toString();
+  Serial.printf("[WiFi] SoftAP uruchomiony! SSID: %s | Haslo: %s | IP: %s\n",
+                AP_SSID, AP_PASSWORD, ipStr.c_str());
+  lcdShow("WiFi:ESP32-GESTY", ("IP:" + ipStr).c_str());
+#else
   lcdShow("Laczenie Wi-Fi", WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -418,12 +435,13 @@ void setup() {
   digitalWrite(LED_GREEN_PIN, LOW);
   Serial.println();
 
-  String ipStr = WiFi.localIP().toString();
+  ipStr = WiFi.localIP().toString();
   Serial.printf("[WiFi] Polaczono! Adres IP: %s\n", ipStr.c_str());
+  lcdShow("IP ESP32:", ipStr.c_str());
+#endif
+
   Serial.printf("[HTTP] Capture: http://%s/capture\n", ipStr.c_str());
   Serial.printf("[HTTP] Gesture: http://%s/gesture?type=open\n", ipStr.c_str());
-
-  lcdShow("IP ESP32:", ipStr.c_str());
   delay(2500);
 
   applyGesture("none");
