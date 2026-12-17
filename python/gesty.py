@@ -1,17 +1,20 @@
 """
-Rozpoznawanie gestów dłoni w czasie rzeczywistym (MVP) z prostym GUI do przełączania źródła:
-  - Tryb 1 ("Kamera MacBook"): obraz z kamery MacBooka (30 FPS, 0 ms laga)
-                              + sterowanie ESP32 po kablu USB (Serial) lub Wi-Fi
-  - Tryb 2 ("Kamera ESP32"):   obraz z kamery OV3660 na ESP32 (:81/stream)
-                              + sterowanie ESP32 po Wi-Fi (/gesture?type=...)
+Rozpoznawanie liter PJM (A-F) w czasie rzeczywistym (MVP) z prostym GUI:
+  - [1] Kamera MacBook: obraz z kamery MacBooka (30 FPS, 0 ms laga)
+                        + sterowanie ESP32 po kablu USB (LED, LCD, głośnik)
+  - [2] Kamera ESP32:   obraz z kamerki OV3660 przesyłany bezpośrednio po kablu USB (460800 baud)
+                        + sterowanie ESP32 po tym samym kablu USB (bez Wi-Fi!)
 
-Przełączanie trybu: kliknij przycisk na górnym pasku okna albo naciśnij klawisz '1' / '2'.
+Przełączanie trybu: kliknij przycisk na górnym pasku okna albo naciśnij '1' / '2'.
 Wyjście: 'q' lub ESC.
 """
 
+import fcntl
 import glob
 import math
 import os
+import select
+import struct
 import termios
 import threading
 import time
@@ -21,18 +24,15 @@ from pathlib import Path
 import cv2
 import mediapipe as mp
 import numpy as np
-import requests
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 # ============================================================
 # 1. KONFIGURACJA
 # ============================================================
-START_WITH_MAC_WEBCAM = True    # Domyślny tryb przy starcie (True = MacBook, False = ESP32)
-ESP32_IP = "192.168.4.1"        # IP ESP32 w trybie SoftAP (sieć: ESP32-GESTY)
-STABLE_FRAMES = 2               # Debounce: szybsza reakcja również na strumieniu z ESP32
-
-GESTURE_TIMEOUT = 1.5           # Timeout wysyłania gestu po HTTP [s]
+START_WITH_MAC_WEBCAM = True    # Domyślny tryb przy starcie (True = MacBook, False = ESP32 USB)
+STABLE_FRAMES = 2               # Debounce: liczba kolejnych identycznych klatek
+SERIAL_BAUD = 460800            # Prędkość USB Serial (macOS IOSSIOSPEED)
 
 MODEL_PATH = Path(__file__).resolve().parent / "hand_landmarker.task"
 MODEL_URL = (
@@ -63,20 +63,33 @@ GESTURE_COLORS = {
 HAND_CONNECTIONS = vision.HandLandmarksConnections.HAND_CONNECTIONS
 WINDOW_NAME = "ESP32 Gesture Recognition MVP"
 
-# Obszary klikalnych przycisków GUI: (x1, y1, x2, y2)
 BTN_MAC_RECT = (10, 8, 250, 46)
 BTN_ESP_RECT = (262, 8, 502, 46)
 
+USB_FRAME_MAGIC = b"\xaa\x55\xaa\x55"
+IOSSIOSPEED = 0x80045402
+
 
 # ============================================================
-# 2. KOMUNIKACJA USB SERIAL Z ESP32 (bez dodatkowych bibliotek)
+# 2. KOMUNIKACJA USB SERIAL Z ESP32 (obraz + komendy gestów)
 # ============================================================
-class Esp32SerialBridge:
-    """Wysyła komendy gestów (open/fist/peace/none) bezpośrednio po kablu USB."""
+class Esp32UsbBridge:
+    """
+    Obsługuje dwukierunkową komunikację z ESP32 po kablu USB (460800 baud):
+      - Wysyła komendy: 'cam_on', 'cam_off', 'a'..'f', 'none'
+      - Odbiera w tle klatki JPEG z OV3660 (nagłówek 0xAA55AA55 + uint32 len + JPEG)
+        i zawsze zachowuje wyłącznie najnowszą klatkę.
+    """
 
     def __init__(self):
         self.fd = None
         self.port_name = None
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._latest_frame = None
+        self._frame_seq = 0
+        self._stop_event = threading.Event()
+        self._thread = None
 
     def connect(self) -> bool:
         if self.fd is not None:
@@ -92,27 +105,87 @@ class Esp32SerialBridge:
             attrs[0] = attrs[1] = attrs[3] = 0
             attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            fcntl.ioctl(fd, IOSSIOSPEED, struct.pack("I", SERIAL_BAUD))
             self.fd = fd
             self.port_name = port
-            print(f"[USB] Połączono z ESP32 na porcie {port}")
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._thread.start()
+            print(f"[USB] Połączono z ESP32 na porcie {port} ({SERIAL_BAUD} baud)")
             return True
         except OSError as exc:
             print(f"[USB] Nie udało się otworzyć {port}: {exc}")
             return False
 
-    def send_gesture(self, gesture: str) -> bool:
+    def _reader_loop(self):
+        buf = bytearray()
+        while not self._stop_event.is_set() and self.fd is not None:
+            try:
+                r, _, _ = select.select([self.fd], [], [], 0.05)
+                if self.fd not in r:
+                    continue
+                chunk = os.read(self.fd, 16384)
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+
+                # Wyciągnij NAJNOWSZĄ kompletną ramkę JPEG z bufora
+                last_jpg = None
+                while True:
+                    idx = buf.find(USB_FRAME_MAGIC)
+                    if idx == -1:
+                        # Zostaw maksymalnie 3 ostatnie bajty na wypadek pociętego nagłówka
+                        if len(buf) > 3:
+                            del buf[:-3]
+                        break
+                    if idx > 0:
+                        del buf[:idx]
+                    if len(buf) < 8:
+                        break
+                    frame_len = struct.unpack_from("<I", buf, 4)[0]
+                    if frame_len == 0 or frame_len > 150000:
+                        # Fałszywy znacznik - przesuń o 4 bajty
+                        del buf[:4]
+                        continue
+                    if len(buf) < 8 + frame_len:
+                        break
+                    last_jpg = bytes(buf[8 : 8 + frame_len])
+                    del buf[: 8 + frame_len]
+
+                if last_jpg is not None:
+                    frame = cv2.imdecode(
+                        np.frombuffer(last_jpg, dtype=np.uint8), cv2.IMREAD_COLOR
+                    )
+                    if frame is not None:
+                        with self._lock:
+                            self._latest_frame = frame
+                            self._frame_seq += 1
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+
+    def send_command(self, cmd: str) -> bool:
         if self.fd is None and not self.connect():
             return False
         try:
-            os.write(self.fd, f"{gesture}\n".encode("ascii"))
-            print(f"[USB] Wysłano gest: {gesture}")
+            with self._write_lock:
+                os.write(self.fd, f"{cmd}\n".encode("ascii"))
             return True
         except OSError as exc:
             print(f"[USB] Błąd zapisu ({exc}), rozłączam...")
             self.close()
             return False
 
+    def get_latest_frame(self, last_seq: int):
+        with self._lock:
+            if self._latest_frame is None:
+                return None, last_seq, False
+            is_new = self._frame_seq != last_seq
+            return self._latest_frame.copy(), self._frame_seq, is_new
+
     def close(self):
+        self._stop_event.set()
         if self.fd is not None:
             try:
                 os.close(self.fd)
@@ -148,7 +221,7 @@ def draw_hand_landmarks(frame: np.ndarray, landmarks) -> None:
 
 
 # ============================================================
-# 4. KLASYFIKJA GESTÓW (MediaPipe Hand Landmarks)
+# 4. KLASYFIKACJA LITER PJM (A-F)
 # ============================================================
 def _dist(p1, p2) -> float:
     return math.hypot(p1.x - p2.x, p1.y - p2.y)
@@ -180,7 +253,6 @@ def classify_gesture(landmarks) -> str:
     index_up, middle_up, ring_up, pinky_up = extended
     up_count = sum(extended)
 
-    # Odległości pomocnicze znormalizowane rozmiarem dłoni
     thumb_to_index = _dist(landmarks[4], landmarks[8]) / palm_size
     thumb_to_middle = _dist(landmarks[4], landmarks[12]) / palm_size
     index_open = _dist(landmarks[8], landmarks[5]) / palm_size
@@ -188,132 +260,24 @@ def classify_gesture(landmarks) -> str:
     index_wrist = _dist(landmarks[8], wrist) / palm_size
     middle_wrist = _dist(landmarks[12], wrist) / palm_size
 
-    # F: środkowy, serdeczny, mały wyprostowane; wskazujący zgięty / złączony z kciukiem
     if middle_up and ring_up and pinky_up and (not index_up or thumb_to_index < 0.45):
         return "f"
-
-    # B: wszystkie 4 palce wyprostowane w górę
     if up_count == 4:
         return "b"
-
-    # D: tylko palec wskazujący wyprostowany
     if index_up and not middle_up and not ring_up and not pinky_up:
         return "d"
-
-    # A / C / E: żaden z 4 palców nie jest wyprostowany pionowo w górę
     if up_count == 0:
-        # C: palce tworzą otwarty łuk w bok (przerwa między kciukiem a wskazującym)
         if 0.38 < thumb_to_index < 1.35 and index_open > 0.42 and middle_open > 0.42:
             return "c"
-        # E: palce złączone płasko z przodu przy kciuku (daszek)
         if thumb_to_index <= 0.38 and thumb_to_middle <= 0.55 and index_wrist > 0.85 and middle_wrist > 0.85:
             return "e"
-        # A: zamknięta pięść
         return "a"
 
     return "none"
 
 
 # ============================================================
-# 5. KOMUNIKACJA Z ESP32 PO WI-FI
-# ============================================================
-class Esp32StreamReader:
-    """
-    Czyta strumień MJPEG (:81/stream) w osobnym wątku i zawsze przechowuje
-    wyłącznie najnowszą klatkę (stare klatki w buforze są odrzucane).
-    """
-
-    def __init__(self, stream_url: str):
-        self.stream_url = stream_url
-        self._lock = threading.Lock()
-        self._latest_frame = None
-        self._frame_seq = 0
-        self._connected = False
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self):
-        while not self._stop_event.is_set():
-            try:
-                with requests.get(
-                    self.stream_url, stream=True, timeout=(2.5, 4.0)
-                ) as resp:
-                    if resp.status_code != 200:
-                        with self._lock:
-                            self._connected = False
-                        time.sleep(0.3)
-                        continue
-                    with self._lock:
-                        self._connected = True
-                    buf = bytearray()
-                    for chunk in resp.iter_content(chunk_size=8192):
-                        if self._stop_event.is_set():
-                            break
-                        if not chunk:
-                            continue
-                        buf.extend(chunk)
-                        # Wyciągnij NAJNOWSZY kompletny JPEG z bufora (odrzuć starsze)
-                        last_jpg = None
-                        while True:
-                            start = buf.find(b"\xff\xd8")
-                            if start == -1:
-                                break
-                            end = buf.find(b"\xff\xd9", start + 2)
-                            if end == -1:
-                                if start > 0:
-                                    del buf[:start]
-                                break
-                            last_jpg = bytes(buf[start : end + 2])
-                            del buf[: end + 2]
-                        if last_jpg is not None:
-                            frame = cv2.imdecode(
-                                np.frombuffer(last_jpg, dtype=np.uint8),
-                                cv2.IMREAD_COLOR,
-                            )
-                            if frame is not None:
-                                with self._lock:
-                                    self._latest_frame = frame
-                                    self._frame_seq += 1
-                        elif len(buf) > 512 * 1024:
-                            buf.clear()
-            except requests.RequestException:
-                with self._lock:
-                    self._connected = False
-                    self._latest_frame = None
-                time.sleep(0.25)
-
-    def get_latest(self, last_seq: int):
-        with self._lock:
-            if not self._connected or self._latest_frame is None:
-                return None, last_seq, False
-            is_new = self._frame_seq != last_seq
-            return self._latest_frame.copy(), self._frame_seq, is_new
-
-    def stop(self):
-        self._stop_event.set()
-
-
-def send_gesture_http(session: requests.Session, gesture_url: str, gesture: str) -> bool:
-    """Wysyła rozpoznany i ustabilizowany gest na endpoint /gesture?type=..."""
-    try:
-        resp = session.get(
-            gesture_url,
-            params={"type": gesture},
-            headers={"Connection": "close"},
-            timeout=GESTURE_TIMEOUT,
-        )
-        if resp.status_code == 200:
-            print(f"[WiFi] Wysłano gest: {gesture} -> {resp.text}")
-            return True
-        return False
-    except requests.RequestException as exc:
-        print(f"[WiFi] Błąd wysyłania gestu '{gesture}': {exc}")
-        return False
-
-
-# ============================================================
-# 6. RYSOWANIE GUI I OBSŁUGA PRZYCISKÓW
+# 5. RYSOWANIE GUI I OBSŁUGA PRZYCISKÓW
 # ============================================================
 def _point_in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
     x1, y1, x2, y2 = rect
@@ -333,10 +297,8 @@ def draw_gui_overlay(
     if frame.shape[1] < 640:
         frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_LINEAR)
 
-    # Półprzezroczysty ciemny panel u góry
     cv2.rectangle(frame, (0, 0), (frame.shape[1], 112), (24, 24, 28), -1)
 
-    # Przycisk 1: Kamera MacBook
     mac_bg = (40, 145, 60) if use_mac_webcam else (60, 60, 68)
     mac_border = (110, 240, 130) if use_mac_webcam else (110, 110, 120)
     cv2.rectangle(frame, BTN_MAC_RECT[:2], BTN_MAC_RECT[2:], mac_bg, -1)
@@ -351,22 +313,20 @@ def draw_gui_overlay(
         2,
     )
 
-    # Przycisk 2: Kamera ESP32
     esp_bg = (190, 105, 30) if not use_mac_webcam else (60, 60, 68)
     esp_border = (255, 185, 80) if not use_mac_webcam else (110, 110, 120)
     cv2.rectangle(frame, BTN_ESP_RECT[:2], BTN_ESP_RECT[2:], esp_bg, -1)
     cv2.rectangle(frame, BTN_ESP_RECT[:2], BTN_ESP_RECT[2:], esp_border, 2)
     cv2.putText(
         frame,
-        "[2] Kamera ESP32",
-        (BTN_ESP_RECT[0] + 20, BTN_ESP_RECT[1] + 25),
+        "[2] ESP32 (USB)",
+        (BTN_ESP_RECT[0] + 24, BTN_ESP_RECT[1] + 25),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
         (255, 255, 255),
         2,
     )
 
-    # Status USB po prawej stronie paska
     usb_text = "USB: OK" if usb_connected else "USB: brak"
     usb_color = (90, 230, 110) if usb_connected else (120, 120, 140)
     cv2.putText(
@@ -379,7 +339,6 @@ def draw_gui_overlay(
         2,
     )
 
-    # Rozpoznany gest i FPS
     color = GESTURE_COLORS.get(confirmed_gesture, (255, 255, 255))
     label = GESTURE_LABELS.get(confirmed_gesture, confirmed_gesture.upper())
     cv2.putText(
@@ -405,7 +364,7 @@ def draw_gui_overlay(
 
 
 def make_placeholder_frame(message: str) -> np.ndarray:
-    """Tworzy klatkę zastępczą, gdy strumień ESP32 jeszcze się łączy."""
+    """Tworzy klatkę zastępczą, gdy brakuje obrazu z kamery."""
     img = np.zeros((480, 640, 3), dtype=np.uint8)
     img[:] = (32, 34, 40)
     cv2.putText(
@@ -430,7 +389,7 @@ def make_placeholder_frame(message: str) -> np.ndarray:
 
 
 # ============================================================
-# 7. PĘTLA GŁÓWNA
+# 6. PĘTLA GŁÓWNA
 # ============================================================
 def open_mac_camera():
     print("[KAMERA] Otwieram kamerę MacBooka...")
@@ -447,10 +406,7 @@ def open_mac_camera():
 
 
 def main():
-    stream_url = f"http://{ESP32_IP}:81/stream"
-    gesture_url = f"http://{ESP32_IP}/gesture"
-
-    print("=== Gesture Recognition MVP (GUI) ===")
+    print("=== Gesture Recognition MVP (USB + MacBook GUI) ===")
     print("Przełączanie trybu: kliknij przycisk na górze lub naciśnij '1' / '2'.")
     print("Wyjście: 'q' lub ESC.")
 
@@ -477,18 +433,18 @@ def main():
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse)
 
-    serial_bridge = Esp32SerialBridge()
-    serial_bridge.connect()
-    session = requests.Session()
+    usb = Esp32UsbBridge()
+    if usb.connect():
+        time.sleep(1.5)  # Krótka chwila na reset płytki po otwarciu portu
+        usb.send_command("cam_off" if state["use_mac"] else "cam_on")
 
     cap = open_mac_camera() if state["use_mac"] else None
-    stream_reader = None if state["use_mac"] else Esp32StreamReader(stream_url)
 
     candidate_gesture = "none"
     candidate_count = 0
     confirmed_gesture = "none"
-
     last_esp_seq = 0
+
     start_time = time.monotonic()
     last_timestamp_ms = -1
     prev_time = time.time()
@@ -497,23 +453,20 @@ def main():
     with vision.HandLandmarker.create_from_options(options) as landmarker:
         try:
             while True:
-                # Obsługa przełączenia źródła kamery
                 if state["requested_mac"] != state["use_mac"]:
                     state["use_mac"] = state["requested_mac"]
                     if state["use_mac"]:
-                        if stream_reader is not None:
-                            stream_reader.stop()
-                            stream_reader = None
+                        usb.send_command("cam_off")
                         if cap is None:
                             cap = open_mac_camera()
-                        print("[TRYB] Przełączono na: Kamera MacBook (USB)")
+                        print("[TRYB] Przełączono na: Kamera MacBook")
                     else:
                         if cap is not None:
                             cap.release()
                             cap = None
                         last_esp_seq = 0
-                        stream_reader = Esp32StreamReader(stream_url)
-                        print(f"[TRYB] Przełączono na: Kamera ESP32 ({ESP32_IP})")
+                        usb.send_command("cam_on")
+                        print("[TRYB] Przełączono na: Kamera ESP32 (USB)")
                     candidate_gesture = "none"
                     candidate_count = 0
 
@@ -530,16 +483,13 @@ def main():
                     if frame is None:
                         frame = make_placeholder_frame("Brak dostepu do kamery MacBooka")
                 else:
-                    if stream_reader is not None:
-                        esp_frame, last_esp_seq, is_new_frame = stream_reader.get_latest(last_esp_seq)
-                    else:
-                        esp_frame = None
+                    esp_frame, last_esp_seq, is_new_frame = usb.get_latest_frame(last_esp_seq)
                     if esp_frame is not None:
                         frame = esp_frame
                         has_real_frame = True
                     else:
-                        frame = make_placeholder_frame(f"Laczenie z ESP32 ({ESP32_IP}:81)...")
-                        time.sleep(0.03)
+                        frame = make_placeholder_frame("Oczekiwanie na obraz z ESP32 po USB...")
+                        time.sleep(0.02)
 
                 raw_gesture = "none"
                 if has_real_frame and is_new_frame:
@@ -569,9 +519,7 @@ def main():
                             f"[GEST] Potwierdzono: {confirmed_gesture} "
                             f"({GESTURE_LABELS[confirmed_gesture]})"
                         )
-                        # Preferuj USB Serial (0 ms laga); w razie braku wyślij po Wi-Fi
-                        if not serial_bridge.send_gesture(confirmed_gesture):
-                            send_gesture_http(session, gesture_url, confirmed_gesture)
+                        usb.send_command(confirmed_gesture)
 
                     now = time.time()
                     dt = now - prev_time
@@ -584,7 +532,7 @@ def main():
                 display_frame = draw_gui_overlay(
                     frame,
                     state["use_mac"],
-                    serial_bridge.fd is not None,
+                    usb.fd is not None,
                     confirmed_gesture,
                     raw_gesture,
                     candidate_count,
@@ -600,12 +548,10 @@ def main():
                 elif key == ord("2"):
                     state["requested_mac"] = False
         finally:
-            if stream_reader is not None:
-                stream_reader.stop()
+            usb.send_command("cam_off")
+            usb.close()
             if cap is not None:
                 cap.release()
-            serial_bridge.close()
-            session.close()
             cv2.destroyAllWindows()
             print("Zakończono działanie programu.")
 

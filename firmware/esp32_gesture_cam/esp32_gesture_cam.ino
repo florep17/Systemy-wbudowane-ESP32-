@@ -57,6 +57,7 @@ WiFiClient streamClient;
 LiquidCrystal_I2C* lcd = nullptr;
 bool lcdAvailable = false;
 String currentGesture = "none";
+bool usbStreamEnabled = false;
 
 // Nieblokująca maszyna stanów dla dźwięków (nie blokuje /capture)
 struct ToneStep {
@@ -396,7 +397,7 @@ void handleNotFound() {
 // 9. SETUP & LOOP
 // ============================================================
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(460800);
   Serial.println();
   Serial.println("=== ESP32-WROVER OV3660 Gesture Cam MVP ===");
 
@@ -463,6 +464,30 @@ void setup() {
   Serial.println("[HTTP] Serwer uruchomiony na porcie 80 (stream na 81).");
 }
 
+void handleUsbStream() {
+  if (!usbStreamEnabled) {
+    return;
+  }
+  static unsigned long lastUsbFrameMs = 0;
+  unsigned long nowMs = millis();
+  if (nowMs - lastUsbFrameMs < 70) {
+    return;
+  }
+  lastUsbFrameMs = nowMs;
+
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    return;
+  }
+
+  const uint8_t magic[4] = {0xAA, 0x55, 0xAA, 0x55};
+  uint32_t len = (uint32_t)fb->len;
+  Serial.write(magic, 4);
+  Serial.write((const uint8_t*)&len, 4);
+  Serial.write(fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+}
+
 void handleSerialCommands() {
   static String serialBuf = "";
   while (Serial.available() > 0) {
@@ -471,10 +496,14 @@ void handleSerialCommands() {
       serialBuf.trim();
       serialBuf.toLowerCase();
       if (serialBuf.length() > 0) {
-        if (applyGesture(serialBuf)) {
-          Serial.printf("[SERIAL] OK:%s\n", serialBuf.c_str());
-        } else {
-          Serial.printf("[SERIAL] Nieznany gest: %s\n", serialBuf.c_str());
+        if (serialBuf == "cam_on") {
+          usbStreamEnabled = true;
+        } else if (serialBuf == "cam_off") {
+          usbStreamEnabled = false;
+        } else if (applyGesture(serialBuf)) {
+          if (!usbStreamEnabled) {
+            Serial.printf("[SERIAL] OK:%s\n", serialBuf.c_str());
+          }
         }
         serialBuf = "";
       }
@@ -489,4 +518,5 @@ void loop() {
   updateTonePattern();
   handleStreamClient();
   handleSerialCommands();
+  handleUsbStream();
 }
