@@ -227,6 +227,7 @@ class Esp32StreamReader:
         self.stream_url = stream_url
         self._lock = threading.Lock()
         self._latest_frame = None
+        self._frame_seq = 0
         self._connected = False
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -273,6 +274,7 @@ class Esp32StreamReader:
                             if frame is not None:
                                 with self._lock:
                                     self._latest_frame = frame
+                                    self._frame_seq += 1
                         elif len(buf) > 512 * 1024:
                             buf.clear()
             except requests.RequestException:
@@ -281,11 +283,12 @@ class Esp32StreamReader:
                     self._latest_frame = None
                 time.sleep(0.25)
 
-    def get_latest(self):
+    def get_latest(self, last_seq: int):
         with self._lock:
             if not self._connected or self._latest_frame is None:
-                return None
-            return self._latest_frame.copy()
+                return None, last_seq, False
+            is_new = self._frame_seq != last_seq
+            return self._latest_frame.copy(), self._frame_seq, is_new
 
     def stop(self):
         self._stop_event.set()
@@ -485,6 +488,7 @@ def main():
     candidate_count = 0
     confirmed_gesture = "none"
 
+    last_esp_seq = 0
     start_time = time.monotonic()
     last_timestamp_ms = -1
     prev_time = time.time()
@@ -507,6 +511,7 @@ def main():
                         if cap is not None:
                             cap.release()
                             cap = None
+                        last_esp_seq = 0
                         stream_reader = Esp32StreamReader(stream_url)
                         print(f"[TRYB] Przełączono na: Kamera ESP32 ({ESP32_IP})")
                     candidate_gesture = "none"
@@ -514,16 +519,21 @@ def main():
 
                 frame = None
                 has_real_frame = False
+                is_new_frame = False
                 if state["use_mac"]:
                     if cap is not None and cap.isOpened():
                         ret, cam_frame = cap.read()
                         if ret and cam_frame is not None:
                             frame = cv2.flip(cam_frame, 1)
                             has_real_frame = True
+                            is_new_frame = True
                     if frame is None:
                         frame = make_placeholder_frame("Brak dostepu do kamery MacBooka")
                 else:
-                    esp_frame = stream_reader.get_latest() if stream_reader else None
+                    if stream_reader is not None:
+                        esp_frame, last_esp_seq, is_new_frame = stream_reader.get_latest(last_esp_seq)
+                    else:
+                        esp_frame = None
                     if esp_frame is not None:
                         frame = esp_frame
                         has_real_frame = True
@@ -532,7 +542,7 @@ def main():
                         time.sleep(0.03)
 
                 raw_gesture = "none"
-                if has_real_frame:
+                if has_real_frame and is_new_frame:
                     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
@@ -563,11 +573,13 @@ def main():
                         if not serial_bridge.send_gesture(confirmed_gesture):
                             send_gesture_http(session, gesture_url, confirmed_gesture)
 
-                now = time.time()
-                dt = now - prev_time
-                prev_time = now
-                if dt > 0:
-                    fps = 0.85 * fps + 0.15 * (1.0 / dt) if fps > 0 else (1.0 / dt)
+                    now = time.time()
+                    dt = now - prev_time
+                    prev_time = now
+                    if dt > 0:
+                        fps = 0.85 * fps + 0.15 * (1.0 / dt) if fps > 0 else (1.0 / dt)
+                elif has_real_frame and not is_new_frame:
+                    time.sleep(0.01)
 
                 display_frame = draw_gui_overlay(
                     frame,

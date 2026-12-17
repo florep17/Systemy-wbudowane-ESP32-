@@ -357,6 +357,14 @@ void handleStreamClient() {
     return;
   }
 
+  // Ogranicz do ~18 FPS (co 55 ms), zeby nie zapchac bufora TCP LwIP
+  static unsigned long lastStreamFrameMs = 0;
+  unsigned long nowMs = millis();
+  if (nowMs - lastStreamFrameMs < 55) {
+    return;
+  }
+  lastStreamFrameMs = nowMs;
+
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     return;
