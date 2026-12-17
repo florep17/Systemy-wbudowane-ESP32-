@@ -47,6 +47,7 @@ GESTURE_LABELS = {
     "d": "LITERA D",
     "e": "LITERA E",
     "f": "LITERA F",
+    "middle": "HUSH HUSH",
     "none": "BRAK LITERY",
 }
 
@@ -57,6 +58,7 @@ GESTURE_COLORS = {
     "d": (0, 220, 100),
     "e": (0, 220, 100),
     "f": (0, 220, 100),
+    "middle": (0, 60, 255),
     "none": (180, 180, 180),
 }
 
@@ -260,6 +262,8 @@ def classify_gesture(landmarks) -> str:
     index_wrist = _dist(landmarks[8], wrist) / palm_size
     middle_wrist = _dist(landmarks[12], wrist) / palm_size
 
+    if middle_up and not index_up and not ring_up and not pinky_up:
+        return "middle"
     if middle_up and ring_up and pinky_up and (not index_up or thumb_to_index < 0.45):
         return "f"
     if up_count == 4:

@@ -69,6 +69,11 @@ const ToneStep TONE_NONE[]  = { {0, 0} };
 const ToneStep TONE_OPEN[]  = { {1400, 140} };
 const ToneStep TONE_FIST[]  = { {320, 220} };
 const ToneStep TONE_PEACE[] = { {880, 100}, {0, 70}, {1100, 120} };
+const ToneStep TONE_HUSH[]  = {
+  {659, 110}, {0, 40}, {659, 110}, {0, 40},
+  {784, 140}, {0, 40}, {659, 120}, {0, 30},
+  {587, 140}, {523, 260}
+};
 
 const ToneStep* activePattern = nullptr;
 size_t activePatternLen = 0;
@@ -198,6 +203,13 @@ bool applyGesture(const String& gesture) {
     lcdShow("System gotowy", "Pokaz litere A-F");
     if (gesture != currentGesture) {
       startTonePattern(TONE_NONE, 0);
+    }
+  } else if (gesture == "middle") {
+    digitalWrite(LED_GREEN_PIN, LOW);
+    digitalWrite(LED_RED_PIN, HIGH);
+    lcdShow("Wykryto gest:", "HUSH HUSH");
+    if (gesture != currentGesture) {
+      startTonePattern(TONE_HUSH, sizeof(TONE_HUSH) / sizeof(ToneStep));
     }
   } else if (gesture == "a" || gesture == "b" || gesture == "c" ||
              gesture == "d" || gesture == "e" || gesture == "f") {
