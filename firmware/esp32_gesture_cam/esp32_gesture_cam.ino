@@ -7,8 +7,8 @@
 // ============================================================
 // 1. KONFIGURACJA WI-FI (uzupełnij swoimi danymi)
 // ============================================================
-const char* WIFI_SSID = "TWOJA_SIEC_WIFI";
-const char* WIFI_PASSWORD = "TWOJE_HASLO_WIFI";
+const char* WIFI_SSID = "iPhone (Kurpiela)";
+const char* WIFI_PASSWORD = "12345678";
 
 // ============================================================
 // 2. PINOUT KAMERY OV3660 (Freenove ESP32-WROVER - NIE ZMIENIAĆ)
@@ -45,6 +45,8 @@ const char* WIFI_PASSWORD = "TWOJE_HASLO_WIFI";
 // 4. OBIEKTY GLOBALNE I STAN
 // ============================================================
 WebServer server(80);
+WiFiServer streamServer(81);
+WiFiClient streamClient;
 LiquidCrystal_I2C* lcd = nullptr;
 bool lcdAvailable = false;
 String currentGesture = "none";
@@ -202,7 +204,7 @@ bool applyGesture(const String& gesture) {
 // 7. INICJALIZACJA KAMERY OV3660
 // ============================================================
 bool initCamera() {
-  camera_config_t config;
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer   = LEDC_TIMER_0;
   config.pin_d0       = Y2_GPIO_NUM;
@@ -228,9 +230,10 @@ bool initCamera() {
 
   if (psramFound()) {
     config.fb_location = CAMERA_FB_IN_PSRAM;
-    config.fb_count    = 2;
-    config.grab_mode   = CAMERA_GRAB_LATEST;
-    Serial.println("[CAM] Wykryto PSRAM - uzywam CAMERA_FB_IN_PSRAM (2 bufory).");
+    config.fb_count    = 1;
+    config.grab_mode   = CAMERA_GRAB_WHEN_EMPTY;
+    Serial.printf("[CAM] Wykryto PSRAM (%u B wolne, heap=%u B) - uzywam CAMERA_FB_IN_PSRAM (1 bufor).\n",
+                  ESP.getFreePsram(), ESP.getFreeHeap());
   } else {
     config.fb_location = CAMERA_FB_IN_DRAM;
     config.fb_count    = 1;
@@ -271,10 +274,12 @@ void handleCapture() {
 
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
   server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Connection", "close");
   server.setContentLength(fb->len);
   server.send(200, "image/jpeg", "");
 
   WiFiClient client = server.client();
+  client.setNoDelay(true);
   client.write(fb->buf, fb->len);
 
   esp_camera_fb_return(fb);
@@ -295,7 +300,61 @@ void handleGesture() {
   }
 
   server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Connection", "close");
   server.send(200, "text/plain", "OK:" + gesture);
+}
+
+void handleStreamClient() {
+  if (!streamClient || !streamClient.connected()) {
+    WiFiClient newClient = streamServer.available();
+    if (!newClient) {
+      return;
+    }
+    streamClient = newClient;
+    streamClient.setNoDelay(true);
+    // Odczytaj nagłówki żądania HTTP (krótki timeout)
+    unsigned long start = millis();
+    while (streamClient.connected() && streamClient.available() == 0 && millis() - start < 200) {
+      delay(1);
+    }
+    while (streamClient.available()) {
+      streamClient.read();
+    }
+    streamClient.print(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+      "Cache-Control: no-store\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Connection: close\r\n\r\n"
+    );
+  }
+
+  if (!streamClient.connected()) {
+    streamClient.stop();
+    return;
+  }
+
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    return;
+  }
+
+  char partHeader[96];
+  int headerLen = snprintf(
+    partHeader,
+    sizeof(partHeader),
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+    (unsigned int)fb->len
+  );
+
+  size_t written1 = streamClient.write((const uint8_t*)partHeader, headerLen);
+  size_t written2 = streamClient.write(fb->buf, fb->len);
+  size_t written3 = streamClient.write((const uint8_t*)"\r\n", 2);
+  esp_camera_fb_return(fb);
+
+  if (written1 == 0 || written2 != fb->len || written3 == 0) {
+    streamClient.stop();
+  }
 }
 
 void handleNotFound() {
@@ -357,10 +416,35 @@ void setup() {
   server.on("/gesture", HTTP_GET, handleGesture);
   server.onNotFound(handleNotFound);
   server.begin();
-  Serial.println("[HTTP] Serwer uruchomiony na porcie 80.");
+  streamServer.begin();
+  Serial.printf("[HTTP] Stream:  http://%s:81/stream\n", ipStr.c_str());
+  Serial.println("[HTTP] Serwer uruchomiony na porcie 80 (stream na 81).");
+}
+
+void handleSerialCommands() {
+  static String serialBuf = "";
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      serialBuf.trim();
+      serialBuf.toLowerCase();
+      if (serialBuf.length() > 0) {
+        if (applyGesture(serialBuf)) {
+          Serial.printf("[SERIAL] OK:%s\n", serialBuf.c_str());
+        } else {
+          Serial.printf("[SERIAL] Nieznany gest: %s\n", serialBuf.c_str());
+        }
+        serialBuf = "";
+      }
+    } else if (serialBuf.length() < 32) {
+      serialBuf += c;
+    }
+  }
 }
 
 void loop() {
   server.handleClient();
   updateTonePattern();
+  handleStreamClient();
+  handleSerialCommands();
 }
